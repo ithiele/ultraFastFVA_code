@@ -1,0 +1,6 @@
+# ultraFastFVA (src/): tested versions
+numpy==2.5.1
+scipy==1.18.0
+gurobipy==13.0.2      # needs a Gurobi licence; free academic licences are available from gurobi.com
+# optional: cobra==0.32.1 for cobra.Model input and src/tests/test_ultrafastfva_cobrapy.py
+# figures_tables/: matplotlib==3.9.2 in addition

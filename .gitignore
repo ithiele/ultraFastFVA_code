@@ -1,0 +1,16 @@
+# no models, run outputs or data in this repository: they are on Zenodo (see README.md)
+*.mat
+*.npz
+*.f32
+*.bas
+*.csv.gz
+*.png
+*.pdf
+*.svg
+ufva_runs/
+src/tests/test_out/
+results/
+output/
+__pycache__/
+*.pyc
+.DS_Store
