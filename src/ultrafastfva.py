@@ -7,6 +7,8 @@
      load_cobra(path)               COBRA Toolbox .mat -> cobra.Model with its coupling constraints
      load_result(run_dir)           ranges solver status and provenance of a finished (or partial) run
      write_model(model, path)       any supported model -> the file fva_warm.py reads
+     fva_batch(models, out_dir)     FVA of MANY SMALL models (e.g. 250,000 microbe reconstructions): a few long-lived
+                                    processes, each solving one model after the other inside itself
    The same functions run from the shell: `python ultrafastfva.py fva|estimate|load ...` (see main()).
 2. Why this way? The wrapper calls fva_warm.py as a subprocess instead of importing it. fva_warm.py starts its own worker
    processes and reads its settings from the environment at import time; a subprocess gives each run a clean
@@ -16,6 +18,14 @@
    failed or hit the limit, with the barrier fallback inside fva_warm.py; a run that exits non-zero is resumed up to
    twice, as fva_watch.sh does. MATLAB calls the command line (system()) rather than MATLAB's pyenv, because pyenv runs
    Python inside the MATLAB process, where multiprocessing workers are unreliable.
+   Batch mode (fva_batch, 2026-12-04) is the exception to "always a subprocess". For a microbe reconstruction of about
+   1,000 reactions the LPs take about 0.13 s, while starting the Python processes of one fva() call takes about 1.6 s
+   (measured on VMH reconstruction 8565), so the start-up hid the whole gain. fva_batch starts `jobs` processes once;
+   each imports fva_warm.py once and calls its main() with --inline for one model after the other, with one worker
+   and no worker process. The run folder of a model is the one fva() writes (same files, same Gurobi logs, same
+   resume), so load_result() reads it. What batch mode gives up is the isolation: a crash of a process loses the
+   model it was solving (recorded as "crashed", the process is replaced, the batch goes on). Use fva() for large
+   models; batch mode never uses more than one worker per model.
 3. What does it depend on? numpy, scipy, gurobipy (already needed by fva_warm.py). COBRApy only if a cobra.Model is
    passed; it is imported lazily, so it is not a requirement. No new library. COBRApy 0.32.1 was tested in its own
    environment with the same gurobipy, numpy and scipy.
@@ -45,14 +55,22 @@
      that near miss. estimate() returns feasible=False with the checks instead of an estimate; fva() raises
      ModelInfeasible. The check without presolve takes about 1 min per setting on a 56k-reaction model.
    - The estimate times only LPs on the presolved model; full-model LPs, cold starts and retries are not in it.
+   - Batch mode: a model is identified by its file name without the extension, so two files of the same name in one
+     batch are refused. A finished model (ok, or infeasible) is skipped when the batch is started again; to solve it
+     again, delete its folder. Vectors and duals are stored by default, as in fva(): for 250,000 microbes and about
+     4 MB per model this is about 1 TB, so pass store_vectors=False (--no-vectors) when the disk cannot hold them.
+     The processes are not recycled, so a memory leak in the solver library would grow over a long batch (not seen).
+     Each process holds one Gurobi environment; the licence must allow `jobs` of them at once on this machine.
 5. How would we know it's working? test_ultrafastfva.py runs fva() on a small model and compares every range with a
    plain two-LPs-per-reaction FVA; it also checks the .mat round trip, the refusal of b != 0, and the command line.
    `ultrafastfva.py check` was run on X42220562 (infeasible, near miss 6.3e-5) and CSM5MCY2 (feasible, verified);
    estimate() on X42220562 returns feasible=False; output in ultrafastfva_wrapper_test_2026-11-10/check_*.json.
    test_ultrafastfva_cobrapy.py does the same for cobra.Model input: e_coli_core against COBRApy's own FVA, and
    CSM5MCY2 loaded through COBRApy with its coupling added back as optlang constraints.
+   test_batch.py runs fva_batch() on generated models (one infeasible, one unreadable file) and checks every range
+   against fva() on the same model and against a plain FVA, the skip on a second start, and the command line.
 """
-import argparse, json, os, subprocess, sys, time, warnings
+import argparse, contextlib, gc, glob, json, multiprocessing as mp, os, queue, subprocess, sys, time, warnings
 import numpy as np, scipy.io as sio, scipy.sparse as sp
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -369,6 +387,160 @@ def load_result(run_dir):
                 wall_s=round(sum(t["wall_s"] for t in tim), 1), passes=tim, run_dir=os.path.abspath(run_dir))
 
 
+# ---------------------------------------------------------------- batch mode: many small models
+BATCH_DONE = ("ok", "infeasible")     # a model with one of these is not solved again when the batch is restarted
+
+
+def _batch_models(models):
+    """A folder (every .mat in it), a text file with one path per line, or a list of paths -> [(name, path)]."""
+    if isinstance(models, (str, os.PathLike)):
+        p = os.fspath(models)
+        if os.path.isdir(p): paths = sorted(glob.glob(os.path.join(p, "*.mat")))
+        elif p.endswith(".mat"): paths = [p]
+        else: paths = [l.split("#")[0].strip() for l in open(p)]
+    else:
+        paths = [os.fspath(x) for x in models]
+    paths = [os.path.abspath(x) for x in paths if x]
+    names = [os.path.splitext(os.path.basename(x))[0] for x in paths]
+    dup = sorted({x for x in names if names.count(x) > 1}) if len(set(names)) != len(names) else []
+    if dup:
+        raise ValueError(f"{len(dup)} model file names occur more than once in the batch, e.g. {dup[:3]}; "
+                         "a model's results folder is named after its file")
+    if not paths:
+        raise ValueError("no model in the batch")
+    return list(zip(names, paths))
+
+
+def _batch_one(fw, name, path, out_dir, o):
+    """One model inside this process: the steps of fva() with one inline worker. Returns the record of the model."""
+    t0 = time.time(); md = os.path.join(out_dir, name); rd = os.path.join(md, "fva"); log = rd + ".log"
+    rec = dict(model=name, path=path, run_dir=rd, start=time.strftime("%Y-%m-%d %H:%M:%S"))
+    keep = {k: os.environ.get(k) for k in ("FVA_MODEL", "FVA_RETRY_FAILED", "FVA_NO_VECTORS", "FVA_COLD_PRESOLVE", "FVA_STAGGER_S")}
+    try:
+        os.makedirs(md, exist_ok=True); mf = os.path.join(md, "fva_model.mat")
+        if not os.path.exists(mf):
+            tmp = os.path.join(md, "fva_model.tmp.mat"); write_model(path, tmp); os.replace(tmp, mf)   # never a half-written model
+        os.environ.update(FVA_MODEL=mf, FVA_COLD_PRESOLVE="1", FVA_STAGGER_S="0")
+        fw.D = md
+        argv = ["--run", "fva", "--workers", "1", "--inline"] + o["opt"]
+
+        def run(extra, limit):
+            fw.LP_TIME_LIMIT = float(limit)
+            for k in ("FVA_RETRY_FAILED", "FVA_NO_VECTORS"): os.environ.pop(k, None)   # main() sets them; they must not leak
+            with open(log, "a") as f, contextlib.redirect_stdout(f), contextlib.redirect_stderr(f):
+                print(f"\n### {time.strftime('%Y-%m-%d %H:%M:%S')} batch, in process {os.getpid()}: fva_warm.py {' '.join(argv + extra)}", flush=True)
+                fw.main(argv + extra)
+            return _last_timing(rd)
+
+        t = run(["--resume"] if glob.glob(os.path.join(rd, "idx_*")) else [], o["lp_time_limit"])
+        if t["pre"]["lps"] + t["full"]["lps"] == 0 and t["unresolved"] > 0:
+            f = feasibility(mf, log_file=os.path.join(rd, "gurobi_feasibility.log"))
+            rec.update(status="infeasible" if f["verdict"] == "infeasible" else "error", message=_infeasible_message(f))
+        else:
+            if o["retry_time_limit"] and t["failed"] > 0:
+                t = run(["--resume", "--retry-failed"], o["retry_time_limit"])
+            rec["status"] = "ok" if t["unresolved"] == 0 else "unresolved"
+        rec.update(n_rxns=int(json.load(open(os.path.join(rd, "run.json")))["n"]), unresolved=int(t["unresolved"]), failed_lps=int(t["failed"]),
+                   lps=int(t["pre"]["lps"] + t["full"]["lps"]), lp_s=round(t["pre"]["lp_s_total"] + t["full"]["lp_s_total"], 4),
+                   forced_zero=t["maps"]["forced_zero"], tied=t["maps"]["tied"], blocked_by_bounds=t["maps"]["blocked_by_bounds"])
+    except (Exception, SystemExit) as e:          # SystemExit: fva_warm.py refuses (for example an existing run of another model)
+        rec.update(status="error", message=f"{type(e).__name__}: {e}"[:500])
+        # An infeasible model usually stops earlier than the start LP: Gurobi's presolve raises, or the maps find a
+        # reaction forced to 0 whose bounds exclude 0. Say "infeasible" only when every setting of feasibility() agrees.
+        try:
+            if os.path.exists(os.path.join(md, "fva_model.mat")):
+                os.makedirs(rd, exist_ok=True)
+                f = feasibility(os.path.join(md, "fva_model.mat"), log_file=os.path.join(rd, "gurobi_feasibility.log"))
+                if f["verdict"] == "infeasible":
+                    rec.update(status="infeasible", message=_infeasible_message(f) + " | stopped by: " + rec["message"][:200])
+        except Exception as e2:
+            rec["message"] += f" | feasibility check failed too: {type(e2).__name__}: {e2}"[:200]
+    finally:
+        for k, v in keep.items():
+            if v is None: os.environ.pop(k, None)
+            else: os.environ[k] = v
+    rec["wall_s"] = round(time.time() - t0, 3)
+    if rec["status"] in BATCH_DONE:
+        tmp = os.path.join(md, "batch_done.tmp.json"); json.dump(rec, open(tmp, "w")); os.replace(tmp, os.path.join(md, "batch_done.json"))
+    gc.collect()
+    return rec
+
+
+def _batch_worker(wid, tasks, results, out_dir, o):
+    """A long-lived batch process: imports fva_warm.py (and Gurobi) once, then solves model after model."""
+    if HERE not in sys.path: sys.path.insert(0, HERE)
+    warnings.filterwarnings("ignore")
+    import fva_warm as fw
+    for name, path in iter(tasks.get, None):
+        results.put(("start", wid, name, path))
+        if os.environ.get("UFVA_TEST_CRASH_ON") == name:      # test_batch.py only: this process dies without a word
+            time.sleep(0.5); os._exit(9)
+        results.put(("done", wid, _batch_one(fw, name, path, out_dir, o)))
+    results.put(("exit", wid))
+
+
+def fva_batch(models, out_dir, jobs=None, lp_time_limit=120, retry_time_limit=300, store_vectors=True, store_duals=True,
+              bound_map=True, verbose=True):
+    """FVA of many small models. Each model gets its own run folder <out_dir>/<file name>/fva, read by load_result().
+
+    models       a folder (every .mat file in it), a text file with one path per line, or a list of paths
+    jobs         processes solving at the same time, one model each (default: CPU count minus 4, at least 1)
+    lp_time_limit, retry_time_limit, store_vectors, store_duals, bound_map: as in fva(), for every model
+    Returns dict(records, counts, wall_s, batch_log). A record has model, status, n_rxns, lps, lp_s, unresolved,
+    wall_s and run_dir. status: ok | infeasible (every setting of feasibility() agrees) | unresolved (range ends
+    still open) | error (message says why) | crashed (its process died) | skipped (finished by an earlier start).
+    Every record is appended to <out_dir>/batch.jsonl as it arrives. Starting the same batch again solves only the
+    models that are not finished, and resumes a model that was interrupted from its files.
+    """
+    if store_duals and not store_vectors:
+        raise ValueError("store_duals needs store_vectors: a dual record is only kept with its vector")
+    todo = _batch_models(models); out_dir = os.path.abspath(out_dir); os.makedirs(out_dir, exist_ok=True)
+    opt = (["--bound-map"] if bound_map else []) + ([] if store_duals else ["--no-duals"]) + ([] if store_vectors else ["--no-vectors"])
+    o = dict(opt=opt, lp_time_limit=lp_time_limit, retry_time_limit=retry_time_limit)
+    t0 = time.time(); records = []; blog = os.path.join(out_dir, "batch.jsonl")
+    left = []
+    for name, path in todo:
+        dp = os.path.join(out_dir, name, "batch_done.json")
+        if os.path.exists(dp): records.append(dict(json.load(open(dp)), status="skipped"))
+        else: left.append((name, path))
+    jobs = max(1, min(jobs or max(1, (os.cpu_count() or 2) - 4), len(left) or 1))
+    if verbose: print(f"batch: {len(todo)} models, {len(todo) - len(left)} finished earlier, {len(left)} to solve in {jobs} processes", flush=True)
+    ctx = mp.get_context("spawn"); tasks, results = ctx.Queue(), ctx.Queue()
+    for x in left: tasks.put(x)
+    for _ in range(jobs): tasks.put(None)
+    start = lambda w: ctx.Process(target=_batch_worker, args=(w, tasks, results, out_dir, o))
+    procs, current, n_done = {}, {}, 0
+    if left:
+        for w in range(jobs): procs[w] = start(w); procs[w].start()
+    with open(blog, "a") as bl:
+        def add(rec):
+            nonlocal n_done
+            records.append(rec); bl.write(json.dumps(rec) + "\n"); bl.flush(); n_done += 1
+            if verbose and (rec["status"] != "ok" or n_done % 100 == 0 or n_done == len(left)):
+                print(f"batch: {n_done} of {len(left)} solved, {time.time() - t0:.0f} s; last {rec['model']}: {rec['status']}"
+                      + (f" ({rec['message'][:120]})" if rec.get("message") else ""), flush=True)
+        while procs:
+            try:
+                msg = results.get(timeout=1)
+            except queue.Empty:                    # nothing waiting to be read: a process that is gone now died without saying so
+                for w, p in list(procs.items()):
+                    if p.is_alive(): continue
+                    p.join(); del procs[w]
+                    if w in current:
+                        name, path = current.pop(w)
+                        add(dict(model=name, path=path, run_dir=os.path.join(out_dir, name, "fva"), status="crashed",
+                                 message=f"its process ended with exit code {p.exitcode}; start the batch again to resume this model"))
+                    if n_done < len(left):         # replace it; it needs its own end marker in the task queue
+                        tasks.put(None); procs[w] = start(w); procs[w].start()
+                continue
+            if msg[0] == "start": current[msg[1]] = (msg[2], msg[3])
+            elif msg[0] == "done": current.pop(msg[1], None); add(msg[2])
+            else: procs.pop(msg[1]).join()
+    counts = {}
+    for r in records: counts[r["status"]] = counts.get(r["status"], 0) + 1
+    return dict(records=records, counts=counts, wall_s=round(time.time() - t0, 1), batch_log=blog, out_dir=out_dir)
+
+
 def estimate(model, out_dir, name="estimate", sample=20, workers=None, python=None, verbose=True):
     """Map counts and a timing sample of `sample` random LP reactions on 1 worker -> estimated wall time on `workers`.
 
@@ -438,7 +610,20 @@ def main(argv=None):
     l = sub.add_parser("load", help="read a finished run"); l.add_argument("run_dir"); l.add_argument("--mat-out")
     k = sub.add_parser("check", help="is the model feasible? one FBA with each of several solver settings")
     k.add_argument("model"); k.add_argument("--time-limit", type=float, default=600); k.add_argument("--json-out")
+    bt = sub.add_parser("batch", help="FVA of many small models, in a few long-lived processes")
+    bt.add_argument("models", nargs="+", help="a folder of .mat files, a text file with one path per line, or several .mat paths")
+    bt.add_argument("out_dir"); bt.add_argument("--jobs", type=int, help="processes solving at the same time, one model each")
+    bt.add_argument("--lp-time-limit", type=float, default=120); bt.add_argument("--retry-time-limit", type=float, default=300)
+    bt.add_argument("--no-vectors", action="store_true"); bt.add_argument("--no-duals", action="store_true")
+    bt.add_argument("--no-bound-map", action="store_true"); bt.add_argument("--quiet", action="store_true")
     a = ap.parse_args(argv)
+    if a.cmd == "batch":
+        r = fva_batch(a.models[0] if len(a.models) == 1 else a.models, a.out_dir, jobs=a.jobs, lp_time_limit=a.lp_time_limit,
+                      retry_time_limit=a.retry_time_limit, store_vectors=not a.no_vectors,
+                      store_duals=not (a.no_duals or a.no_vectors), bound_map=not a.no_bound_map, verbose=not a.quiet)
+        print(f"done: {len(r['records'])} models in {r['wall_s']:.0f} s: " + ", ".join(f"{v} {k}" for k, v in sorted(r["counts"].items()))
+              + f"; {r['batch_log']}")
+        return 0 if set(r["counts"]) <= {"ok", "skipped", "infeasible"} else 1
     if a.cmd == "fva":
         rx = None
         if a.rxns:

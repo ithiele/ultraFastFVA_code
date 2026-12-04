@@ -52,6 +52,20 @@ res = uf.fva("model.mat", "fva_out", workers=8)      # COBRA Toolbox .mat file, 
 res["fmin"], res["fmax"], res["rxns"]                 # NaN where a value could not be determined
 ```
 
+For many small models, such as microbe reconstructions, use the batch mode:
+
+```python
+r = uf.fva_batch("models_folder", "batch_out", jobs=24)       # a folder of .mat files, a list of paths, or a list file
+r["counts"]                                                    # e.g. {'ok': 95, 'infeasible': 1}
+res = uf.load_result("batch_out/<model file name>/fva")        # the same run folder as uf.fva writes
+```
+
+`uf.fva` starts new Python processes for every model, which takes about 1.6 s and is negligible for a large model. For
+a reconstruction of about 1,000 reactions, the LPs take about 0.1 s, so the start-up dominates. `uf.fva_batch` starts
+`jobs` processes once, and each solves one model after the other. Every record is appended to `batch_out/batch.jsonl`.
+A batch that is started again solves only the models that are not finished. Vectors and duals are stored by default
+(about 1.2 MB per model of 1,000 reactions, about 0.4 MB with `store_vectors=False`).
+
 `uf.estimate("model.mat", "fva_out")` estimates the solving time of a complete FVA from a sample of 20 reactions,
 before a run is started. `uf.feasibility("model.mat")` checks whether the model is feasible with several solver
 settings. `uf.load_cobra("model.mat")` loads a COBRA Toolbox model into COBRApy **with** its coupling constraints.
@@ -63,6 +77,7 @@ python src/ultrafastfva.py fva model.mat fva_out --workers 8
 python src/ultrafastfva.py estimate model.mat fva_out --workers 8
 python src/ultrafastfva.py check model.mat
 python src/ultrafastfva.py fva model.mat fva_out --run ko --reuse fva_out/fva     # reuse a previous FVA
+python src/ultrafastfva.py batch models_folder batch_out --jobs 24               # many small models
 ```
 
 ### MATLAB
@@ -90,6 +105,8 @@ Python with gurobipy is taken from the environment variable `ULTRAFASTFVA_PYTHON
   then is reported as unsolved (NaN), never as a bound or 0.
 - Flux vectors (and duals) of every LP are stored by default, about 4 bytes × reactions per LP. Use
   `store_vectors=False` (`--no-vectors`) for very large models. Without vectors, a later FVA cannot reuse this one.
+- With several workers, `uf.fva` starts them 3 s apart (`stagger_s`), because building a huge model needs far more
+  memory than solving it. For a small model this delay is longer than the FVA: use one worker, or the batch mode.
 - Every run writes its Gurobi log (one file per worker, with a marker line before each LP) into the run folder.
 
 ## Tests
@@ -98,6 +115,7 @@ Python with gurobipy is taken from the environment variable `ULTRAFASTFVA_PYTHON
 cd src
 python tests/test_resume.py                 # bookkeeping, resume after a crash, reductions, reuse (generated network)
 python tests/test_ultrafastfva.py           # wrapper against a plain FVA (generated model of 406 reactions)
+python tests/test_batch.py                  # batch mode against fva() and a plain FVA (generated models)
 python tests/test_ultrafastfva_cobrapy.py   # cobra.Model input (needs COBRApy); set UFVA_TEST_COBRA_MAT for part 2
 ```
 

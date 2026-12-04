@@ -332,7 +332,7 @@ def restore(rd, phase, store_duals, f, st, closed, claimed):
     return n_lp, n_c
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--run", required=True, help="run name; output goes to <D>/<run>")
     ap.add_argument("--resume", action="store_true", help="continue the run of this name from its files")
@@ -348,7 +348,11 @@ def main():
     ap.add_argument("--reuse-below", help="an earlier run on this network minus appended reactions, under the same or tighter "
                     "bounds (e.g. harvey1 for Harvey + demands): its vectors and ranges bound the new run from below (reuse.py)")
     ap.add_argument("--rxns", help="reactions of interest: a file with one abbreviation per line, or a comma-separated list")
-    args = ap.parse_args()
+    ap.add_argument("--inline", action="store_true", help="solve inside this process instead of starting worker processes; needs "
+                    "--workers 1. For many small models in one long-lived process (ultrafastfva.fva_batch), where starting a "
+                    "process costs more than the LPs")
+    args = ap.parse_args(argv)
+    if args.inline and args.workers != 1: raise SystemExit("--inline needs --workers 1")
     if args.retry_failed: os.environ["FVA_RETRY_FAILED"] = "1"
     if args.no_vectors:
         if not args.no_duals: raise SystemExit("--no-vectors needs --no-duals: a dual record is only kept with its vector")
@@ -487,11 +491,14 @@ def main():
         if left == 0:
             continue
         t1 = time.perf_counter()
-        ps = [mp.Process(target=worker, args=(k, phase, rd, tg, sidx, *(pre_args if phase == "pre" else (np.arange(n), None, None)),
-                                              eff_lb, eff_ub, pl, pu, raw_flags, raw_f, raw_status,
-                                              lock, not args.no_duals, args.limit))
-              for k in range(min(args.workers, int(os.environ.get("FVA_FULL_WORKERS", args.workers))) if phase == "full" else args.workers)]
-        [p.start() for p in ps]; [p.join() for p in ps]
+        wargs = lambda k: (k, phase, rd, tg, sidx, *(pre_args if phase == "pre" else (np.arange(n), None, None)),
+                           eff_lb, eff_ub, pl, pu, raw_flags, raw_f, raw_status, lock, not args.no_duals, args.limit)
+        if args.inline:                                     # same worker, same files, in this process (batch mode)
+            worker(*wargs(0))
+        else:
+            ps = [mp.Process(target=worker, args=wargs(k))
+                  for k in range(min(args.workers, int(os.environ.get("FVA_FULL_WORKERS", args.workers))) if phase == "full" else args.workers)]
+            [p.start() for p in ps]; [p.join() for p in ps]
         phase_s[phase] = round(time.perf_counter() - t1, 1)
         print(f"phase {phase} done in {phase_s[phase]:.0f}s", flush=True)
     # ends closed by observation take their own bound; they were never solved
