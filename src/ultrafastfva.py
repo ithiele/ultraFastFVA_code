@@ -61,6 +61,9 @@
      4 MB per model this is about 1 TB, so pass store_vectors=False (--no-vectors) when the disk cannot hold them.
      The processes are not recycled, so a memory leak in the solver library would grow over a long batch (not seen).
      Each process holds one Gurobi environment; the licence must allow `jobs` of them at once on this machine.
+     The batch processes are started with 'spawn' and import the calling script again, so fva_batch must be called
+     from a script file under `if __name__ == "__main__":` (or from the command line). When the processes cannot
+     start, fva_batch stops with this explanation after jobs + 3 failed starts instead of replacing them for ever.
 5. How would we know it's working? test_ultrafastfva.py runs fva() on a small model and compares every range with a
    plain two-LPs-per-reaction FVA; it also checks the .mat round trip, the refusal of b != 0, and the command line.
    `ultrafastfva.py check` was run on X42220562 (infeasible, near miss 6.3e-5) and CSM5MCY2 (feasible, verified);
@@ -510,6 +513,7 @@ def fva_batch(models, out_dir, jobs=None, lp_time_limit=120, retry_time_limit=30
     for _ in range(jobs): tasks.put(None)
     start = lambda w: ctx.Process(target=_batch_worker, args=(w, tasks, results, out_dir, o))
     procs, current, n_done = {}, {}, 0
+    began, no_start = set(), 0                 # processes that took a model; processes in a row that died before taking one
     if left:
         for w in range(jobs): procs[w] = start(w); procs[w].start()
     with open(blog, "a") as bl:
@@ -526,6 +530,14 @@ def fva_batch(models, out_dir, jobs=None, lp_time_limit=120, retry_time_limit=30
                 for w, p in list(procs.items()):
                     if p.is_alive(): continue
                     p.join(); del procs[w]
+                    if w in began: began.discard(w); no_start = 0
+                    else: no_start += 1
+                    if no_start > jobs + 2:        # replacing them would go on for ever (found 2026-12-04 with a script read from stdin)
+                        for q in procs.values(): q.terminate()
+                        raise RuntimeError(f"{no_start} batch processes in a row ended (exit code {p.exitcode}) before taking a model. "
+                                           "They are started with 'spawn' and import the calling script again: call fva_batch from a "
+                                           "script file, inside `if __name__ == \"__main__\":`, not from standard input or `python -c`; "
+                                           "or use the command line (`ultrafastfva.py batch`).")
                     if w in current:
                         name, path = current.pop(w)
                         add(dict(model=name, path=path, run_dir=os.path.join(out_dir, name, "fva"), status="crashed",
@@ -533,7 +545,7 @@ def fva_batch(models, out_dir, jobs=None, lp_time_limit=120, retry_time_limit=30
                     if n_done < len(left):         # replace it; it needs its own end marker in the task queue
                         tasks.put(None); procs[w] = start(w); procs[w].start()
                 continue
-            if msg[0] == "start": current[msg[1]] = (msg[2], msg[3])
+            if msg[0] == "start": current[msg[1]] = (msg[2], msg[3]); began.add(msg[1])
             elif msg[0] == "done": current.pop(msg[1], None); add(msg[2])
             else: procs.pop(msg[1]).join()
     counts = {}

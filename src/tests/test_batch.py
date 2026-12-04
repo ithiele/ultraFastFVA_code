@@ -123,6 +123,14 @@ def main():
                         os.path.join(MD, "d.mat"), os.path.join(OUT, "runs_cli"), "--jobs", "2", "--quiet"], capture_output=True, text=True)
     check("command line", p.returncode == 0 and "2 ok" in p.stdout, p.stdout.strip()[-90:])
 
+    # processes that cannot start (the calling script comes from standard input): an error, not an endless loop
+    code = f"import sys; sys.path.insert(0, {SRC!r}); import ultrafastfva as uf\nuf.fva_batch({MD!r}, {os.path.join(OUT, 'runs_stdin')!r}, jobs=2, verbose=False)\n"
+    try:
+        p = subprocess.run([sys.executable, "-W", "ignore", "-"], input=code, capture_output=True, text=True, timeout=120)
+        check("processes that cannot start stop the batch with an explanation", p.returncode != 0 and "before taking a model" in p.stderr)
+    except subprocess.TimeoutExpired:
+        check("processes that cannot start stop the batch with an explanation", False, "still running after 120 s")
+
     print("ALL PASSED" if ok else "SOME CHECKS FAILED")
     return 0 if ok else 1
 
